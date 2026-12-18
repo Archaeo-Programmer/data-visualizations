@@ -65,4 +65,4 @@ This repository contains my code and output for my data visualizations.
 
 ## [**15-bihar-rivers**](https://github.com/Archaeo-Programmer/data-visualizations/tree/main/15-bihar-rivers)
 
-[![Every river in Bihar, daily flow compared with the 1991–2020 normal, 2022–2026](https://github.com/Archaeo-Programmer/data-visualizations/blob/main/15-bihar-rivers/media/preview_2024-10-01.jpg?raw=true)](https://github.com/Archaeo-Programmer/data-visualizations/blob/main/15-bihar-rivers/media/bihar_rivers_square.mp4)
+[![Every river in Bihar: daily river flow compared with the 1991–2020 normal, 2024 monsoon](https://github.com/Archaeo-Programmer/data-visualizations/blob/main/15-bihar-rivers/media/bihar_rivers_2024_monsoon.gif?raw=true)](https://github.com/Archaeo-Programmer/data-visualizations/blob/main/15-bihar-rivers/media/bihar_rivers_square.mp4)

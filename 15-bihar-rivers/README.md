@@ -16,6 +16,7 @@ The video slows down from June to October so the monsoon can be followed.
 | `media/bihar_rivers_square.mp4` | 1080×1080 video, 48 s (Instagram, LinkedIn) | 15 MB |
 | `media/bihar_rivers_1080p.mp4` | 1920×1080 video, 48 s (slides, YouTube) | 25 MB |
 | `media/bihar_rivers_square_720.mp4` | 720×720 copy for embedding in a README | 2 MB |
+| `media/bihar_rivers_2024_monsoon.gif` | GIF of the 2024 monsoon (May–Nov), 540 px | 6.3 MB |
 | `media/preview_2024-10-01.jpg` | Still frame, 1 Oct 2024 | 0.3 MB |
 | `docs/METRICS.md` | Method, sources, metric choice, validation | – |
 | `docs/provenance.png` | Data workflow diagram | – |
