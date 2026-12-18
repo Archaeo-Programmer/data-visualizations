@@ -1,0 +1,926 @@
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/0.160.0/three.min.js"></script>
+<script>
+(function(){
+"use strict";
+const $ = s => document.querySelector(s);
+const SIZE = 100;          // world units across the longer map axis
+const HEIGHT = 13;         // max ribbon height in world units
+const SPEED = 7;           // base frames per second of animation
+const SPEEDS = [0.25, 0.5, 1, 2, 4];   // multipliers offered by the button
+const ZREF = 120;          // meters; below this the terrain scale is ~linear
+const EXAG = 3.05;         // multiplier on log1p(z / ZREF)
+const WIDTH0 = 0.028;      // half-width of an order-1 stream, world units
+const WIDTH_K = 1.38;      // half-width multiplier per stream order
+
+// Watershed fills: one dark, low-saturation tint per HUC8, spread around the
+// hue wheel so neighboring basins separate, and dark enough that the lit
+// ribbons stay the brightest thing on the map.
+const BASIN_COLORS = [
+  0x0E1A26, 0x0F2027, 0x112422, 0x14251D, 0x1A281E, 0x1F2A1B, 0x25291A,
+  0x27241A, 0x271E1D, 0x231B23, 0x1C1B29, 0x151D2B, 0x0F1F2D];
+
+/* ---------- inflate the packed payload ---------- */
+async function inflate(b64){
+  const bin = atob(b64), n = bin.length, u8 = new Uint8Array(n);
+  for (let i = 0; i < n; i++) u8[i] = bin.charCodeAt(i);
+  const ds = new DecompressionStream("gzip");
+  const buf = await new Response(
+    new Blob([u8]).stream().pipeThrough(ds)).arrayBuffer();
+  return new Uint8Array(buf);
+}
+
+function unpack(raw){
+  const dv = new DataView(raw.buffer);
+  const hlen = dv.getUint32(0, true);
+  const meta = JSON.parse(new TextDecoder().decode(raw.subarray(4, 4 + hlen)));
+  let o = 4 + hlen;
+  const nR = meta.nReach, nF = meta.nFrames, nV = meta.nVerts,
+        nP = meta.nPath;
+  const xy = new Int16Array(raw.buffer.slice(o, o + nV * 4)); o += nV * 4;
+  const vreach = new Uint16Array(raw.buffer.slice(o, o + nV * 2)); o += nV * 2;
+  const vbase = new Uint16Array(raw.buffer.slice(o, o + nV * 2)); o += nV * 2;
+  const off = new Uint32Array(raw.buffer.slice(o, o + (nP + 1) * 4)); o += (nP + 1) * 4;
+  const ord = raw.subarray(o, o + nR); o += nR;
+  const reg = raw.subarray(o, o + nR); o += nR;      // in-Bihar flag
+  const sig = raw.subarray(o, o + nR); o += nR;      // confidence 0-255
+  const flow = raw.subarray(o, o + nF * nR); o += nF * nR;
+  const temp = raw.subarray(o, o + nF * nR); o += nF * nR;   // seasonal percentile
+  const pct  = raw.subarray(o, o + nF * nR); o += nF * nR;   // all-days percentile
+  const t = meta.terrain, nT = t.w * t.h;
+  const telev = new Uint16Array(raw.buffer.slice(o, o + nT * 2)); o += nT * 2;
+  const tbasin = raw.subarray(o, o + nT); o += nT;
+  const tin = raw.subarray(o, o + nT);
+  return {meta, xy, vreach, vbase, off, ord, reg, sig, flow, temp, pct, telev, tbasin, tin};
+}
+
+/* ---------- scene ---------- */
+let D, renderer, scene, camera, mat, tex, texData, texW, texH;
+let frame = 0, playing = true, last = 0, acc = 0;
+let showDams = true, showBasins = true, showLabels = false, showRivers = true;
+let damGroup, basinGroup, terrainMesh, labelEls = [], damEls = [];
+let terrainColors, terrainNeutral, terrainPlain, stateGroup, riverMesh, bandMesh, bandMat, gaugePins;
+let showBand = false;
+// Which array drives color. Both are percentiles against the same 30-year
+// baseline (1991-2020 WMO normal). "pct" ranks today's flow among ALL days -- how high is
+// this river -- and is the default because it inherits raw discharge's skill
+// against the gauge thresholds exactly (a monotonic transform within a reach).
+// "season" ranks it among the same +/-7 days of the year in all 30 years --
+// how unusual for the time of year (the USGS WaterWatch convention).
+let colourMode = "pct";
+const LEG = {
+  pct:    ["lowest", "normal", "top 10%"],
+  season: ["much below normal", "normal for the date", "much above normal"]};
+const LEVEL = p => p >= 90 ? "very high" : p >= 75 ? "high" : p > 25 ? "normal"
+                 : p >= 10 ? "low" : "very low";
+const SEASON = p => p >= 90 ? "much above normal" : p >= 75 ? "above normal"
+                  : p > 25 ? "normal" : p >= 10 ? "below normal" : "much below normal";
+let speedIdx = 2;      // index into SPEEDS; 2 == 1x
+const orbit = {az: 0, el: 0.52, dist: 175, tx: 0, ty: -2, touched: false};
+let fitDist = 175;
+
+// Quantized elevation -> world units, exaggerated so 700 m of Connecticut
+// relief is actually visible at a scale where the state is 100 units across.
+// Bihar holds 31-324 m across the whole state while the DEM reaches 8,726 m in
+// Nepal a short way north. No single linear exaggeration serves both, so height
+// is a power law in elevation: it expands the first hundred meters, where all
+// of Bihar's structure lives, and compresses the top of the range so the
+// Himalayan wall still reads as a wall without erasing the plain it drains to.
+// A power law still let the Himalaya dominate: it put Bihar's whole 31-324 m
+// range inside 2.5 world units while the mountains took 20. A LOG transform
+// compresses the top far harder for the same footprint, so Bihar's uplands --
+// the Kaimur range in the south-west, the plateau fringe in the south-east --
+// gain relief while the mountain wall shrinks to something the frame holds.
+function elevWorld(q, m){
+  const t = m.terrain;
+  const meters = Math.max((q / 65535) * (t.zmax - t.zmin) + t.zmin, 0);
+  return Math.log1p(meters / ZREF) * EXAG;
+}
+
+// Terrain height under a normalized map coordinate, so outlines, dam marks
+// and labels sit on the surface instead of being buried inside it.
+function elevAtN(nx, ny, m){
+  const t = m.terrain, [x0, y0, x1, y1] = t.bounds;
+  const lon = nx * m.span + m.bbox[0], lat = ny * m.span + m.bbox[1];
+  const c = Math.round((lon - x0) / (x1 - x0) * (t.w - 1));
+  const r = Math.round((y1 - lat) / (y1 - y0) * (t.h - 1));
+  if (c < 0 || c >= t.w || r < 0 || r >= t.h) return 0;
+  return elevWorld(D.telev[r * t.w + c], m);
+}
+
+function toWorld(nx, ny, m){
+  const w = m.bbox[2] - m.bbox[0], h = m.bbox[3] - m.bbox[1];
+  return [(nx - (w / m.span) / 2) * SIZE, (ny - (h / m.span) / 2) * SIZE];
+}
+
+// Lowland green through rock to snow, so height reads as height.
+const HYPSO = [[0,0x16211A],[250,0x243019],[800,0x40371F],[1800,0x4E4237],
+               [3200,0x5C5A5C],[4600,0x8E8E94],[5600,0xC9CDD4],[7000,0xE8ECF2]];
+function hypsometric(zWorld, m){
+  const t = m.terrain;
+  const meters = (Math.exp(Math.max(zWorld, 0) / EXAG) - 1) * ZREF;
+  for (let k = HYPSO.length - 1; k >= 0; k--){
+    if (meters >= HYPSO[k][0]){
+      if (k === HYPSO.length - 1) return HYPSO[k][1];
+      const [e0, c0] = HYPSO[k], [e1, c1] = HYPSO[k + 1];
+      const f = (meters - e0) / (e1 - e0);
+      const r = ((c0 >> 16 & 255) * (1 - f) + (c1 >> 16 & 255) * f) | 0;
+      const g = ((c0 >> 8 & 255) * (1 - f) + (c1 >> 8 & 255) * f) | 0;
+      const bb = ((c0 & 255) * (1 - f) + (c1 & 255) * f) | 0;
+      return (r << 16) | (g << 8) | bb;
+    }
+  }
+  return HYPSO[0][1];
+}
+
+function buildTerrain(){
+  const {meta: m, telev, tbasin} = D;
+  const t = m.terrain, W = t.w, H = t.h;
+  const [dx0, dy0, dx1, dy1] = t.bounds;
+
+  const pos = new Float32Array(W * H * 3);
+  const col = new Float32Array(W * H * 3);
+  const nrm = new Float32Array(W * H * 3);
+  const zs = new Float32Array(W * H);
+
+  for (let r = 0; r < H; r++){
+    const lat = dy1 - (r / (H - 1)) * (dy1 - dy0);
+    for (let c = 0; c < W; c++){
+      const i = r * W + c;
+      const lon = dx0 + (c / (W - 1)) * (dx1 - dx0);
+      const [wx, wy] = toWorld((lon - m.bbox[0]) / m.span,
+                               (lat - m.bbox[1]) / m.span, m);
+      const z = elevWorld(telev[i], m);
+      zs[i] = z;
+      pos[i*3] = wx; pos[i*3+1] = wy; pos[i*3+2] = z;
+      // Inside Bihar, color by watershed. Outside, color by ELEVATION --
+      // the Himalayan front is the reason this map exists, and painting it a
+      // flat dark tone made it vanish into the background entirely.
+      const b = tbasin[i], insideB = D.tin[i];
+      const hex = insideB ? BASIN_COLORS[(b === 255 ? 0 : b) % BASIN_COLORS.length]
+                          : hypsometric(z, m);
+      col[i*3]   = ((hex >> 16) & 255) / 255;
+      col[i*3+1] = ((hex >> 8) & 255) / 255;
+      col[i*3+2] = (hex & 255) / 255;
+    }
+  }
+
+  // Normals from the height field, for relief shading.
+  const sx = (toWorld(1 / m.span * (dx1 - dx0) / (W - 1), 0, m)[0] -
+              toWorld(0, 0, m)[0]);
+  const sy = (toWorld(0, 1 / m.span * (dy1 - dy0) / (H - 1), m)[1] -
+              toWorld(0, 0, m)[1]);
+  for (let r = 0; r < H; r++){
+    for (let c = 0; c < W; c++){
+      const i = r * W + c;
+      const l = zs[r * W + Math.max(c - 1, 0)];
+      const rr = zs[r * W + Math.min(c + 1, W - 1)];
+      const u = zs[Math.max(r - 1, 0) * W + c];
+      const d = zs[Math.min(r + 1, H - 1) * W + c];
+      let nx = -(rr - l) / (2 * sx), ny = (d - u) / (2 * Math.abs(sy)), nz = 1;
+      const len = Math.hypot(nx, ny, nz) || 1;
+      nrm[i*3] = nx / len; nrm[i*3+1] = ny / len; nrm[i*3+2] = nz / len;
+    }
+  }
+
+  // Only emit quads whose four corners are all inside Connecticut.
+  const idx = [];
+  for (let r = 0; r < H - 1; r++){
+    for (let c = 0; c < W - 1; c++){
+      const a = r * W + c, b = a + 1, e = a + W, f = e + 1;
+      // the whole frame is drawn -- the Himalayan front is the point --
+      // so no quad is skipped
+      idx.push(a, e, b, b, e, f);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  g.setAttribute("color", new THREE.BufferAttribute(col, 3));
+  g.setAttribute("normal", new THREE.BufferAttribute(nrm, 3));
+  g.setIndex(idx.length > 65535 ? new THREE.Uint32BufferAttribute(idx, 1)
+                                : new THREE.Uint16BufferAttribute(idx, 1));
+
+  const mat = new THREE.ShaderMaterial({
+    uniforms: {uLight: {value: new THREE.Vector3(-0.45, 0.55, 0.70).normalize()}},
+    vertexShader: `
+      varying vec3 vC; varying vec3 vN;
+      void main(){
+        vC = color; vN = normalize(normal);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }`,
+    fragmentShader: `
+      precision highp float;
+      varying vec3 vC; varying vec3 vN; uniform vec3 uLight;
+      void main(){
+        float lam = max(dot(normalize(vN), uLight), 0.0);
+        // Ambient floor keeps shaded slopes from going pure black; the
+        // rim term picks out ridgelines the way a relief map does.
+        float rim = pow(1.0 - abs(vN.z), 2.0) * 0.25;
+        gl_FragColor = vec4(vC * (0.55 + 0.80 * lam) + rim * vec3(0.10,0.13,0.19), 1.0);
+      }`,
+    vertexColors: true, side: THREE.DoubleSide
+  });
+  terrainColors = col.slice();
+  terrainNeutral = new Float32Array(col.length);
+  for (let i = 0; i < col.length; i += 3){
+    // Luminance-matched gray-blue, so toggling changes hue, not brightness.
+    const l = 0.30 * col[i] + 0.59 * col[i+1] + 0.11 * col[i+2];
+    terrainNeutral[i] = l * 0.86; terrainNeutral[i+1] = l * 0.97;
+    terrainNeutral[i+2] = l * 1.22;
+  }
+  // Video style: no watershed tints; elevation colors everywhere, Bihar a
+  // touch brighter than its surroundings, and its border painted onto the
+  // terrain as a light band (so ribbons in front still hide it correctly).
+  terrainPlain = new Float32Array(col.length);
+  const TIN = D.tin, BW = 2;
+  const edge = i => {
+    const r = (i / W) | 0, c = i % W;
+    for (let dr = -BW; dr <= BW; dr++) for (let dc = -BW; dc <= BW; dc++){
+      const rr = r + dr, cc = c + dc;
+      if (rr >= 0 && rr < H && cc >= 0 && cc < W && TIN[rr * W + cc] !== TIN[i]) return true;
+    }
+    return false;
+  };
+  for (let i = 0; i < zs.length; i++){
+    let rgb;
+    if (edge(i)) rgb = [0.90, 0.92, 0.95];
+    else {
+      const hex = hypsometric(zs[i], m), k = TIN[i] ? 1.15 : 0.75;
+      rgb = [((hex >> 16) & 255) / 255 * k, ((hex >> 8) & 255) / 255 * k, (hex & 255) / 255 * k];
+    }
+    terrainPlain[i*3] = rgb[0]; terrainPlain[i*3+1] = rgb[1]; terrainPlain[i*3+2] = rgb[2];
+  }
+  terrainMesh = new THREE.Mesh(g, mat);
+  scene.add(terrainMesh);
+  console.log("[terrain] " + (idx.length / 3) + " triangles");
+}
+
+function buildRibbons(){
+  const {meta: m, xy, vreach, vbase, off, ord, reg, sig} = D;
+  const nP = m.nPath, nV = m.nVerts;
+  // Four vertices per centreline point: left/right bank, bed and surface.
+  // A ribbon with real width reads as a solid channel instead of a hairline,
+  // and wider trunks separate visually from their tributaries.
+  const pos = new Float32Array(nV * 4 * 3);
+  const aTop = new Float32Array(nV * 4);
+  const aReach = new Float32Array(nV * 4);
+  const aOrd = new Float32Array(nV * 4);
+  const aReg = new Float32Array(nV * 4);
+  const aSig = new Float32Array(nV * 4);
+
+  let tris = 0;
+  for (let p = 0; p < nP; p++) tris += Math.max(0, off[p+1] - off[p] - 1) * 6;
+  const idx = new Uint32Array(tris * 3);
+  let ii = 0;
+
+  const px = new Float64Array(nV), py = new Float64Array(nV);
+  for (let i = 0; i < nV; i++){
+    const w = toWorld(xy[i*2] / 32000, xy[i*2+1] / 32000, m);
+    px[i] = w[0]; py[i] = w[1];
+  }
+
+  for (let p = 0; p < nP; p++){
+    const a = off[p], b = off[p+1];
+    for (let i = a; i < b; i++){
+      const r = vreach[i];
+      const hw = WIDTH0 * Math.pow(WIDTH_K, Math.max(ord[r], 1) - 1);
+      // Perpendicular from the local centreline direction.
+      const i0 = Math.max(i - 1, a), i1 = Math.min(i + 1, b - 1);
+      let dx = px[i1] - px[i0], dy = py[i1] - py[i0];
+      const L = Math.hypot(dx, dy) || 1;
+      const ox = -dy / L * hw, oy = dx / L * hw;
+      const zb = elevWorld(vbase[i], m);
+      for (let k = 0; k < 4; k++){
+        const side = (k & 1) ? 1 : -1, top = (k >> 1);
+        const v = i * 4 + k;
+        pos[v*3] = px[i] + ox * side;
+        pos[v*3+1] = py[i] + oy * side;
+        pos[v*3+2] = zb;
+        aTop[v] = top; aReach[v] = r; aOrd[v] = ord[r]; aReg[v] = reg[r];
+        aSig[v] = sig[r] / 255;                 // 0-1 confidence
+      }
+    }
+    for (let i = a; i < b - 1; i++){
+      const A = i*4, B = (i+1)*4;          // +0 bl, +1 br, +2 tl, +3 tr
+      idx[ii++]=A+0; idx[ii++]=B+0; idx[ii++]=A+2;   // left bank
+      idx[ii++]=A+2; idx[ii++]=B+0; idx[ii++]=B+2;
+      idx[ii++]=A+1; idx[ii++]=A+3; idx[ii++]=B+1;   // right bank
+      idx[ii++]=A+3; idx[ii++]=B+3; idx[ii++]=B+1;
+      idx[ii++]=A+2; idx[ii++]=B+2; idx[ii++]=A+3;   // surface
+      idx[ii++]=A+3; idx[ii++]=B+2; idx[ii++]=B+3;
+    }
+  }
+
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  g.setAttribute("aTop", new THREE.BufferAttribute(aTop, 1));
+  g.setAttribute("aReach", new THREE.BufferAttribute(aReach, 1));
+  g.setAttribute("aOrd", new THREE.BufferAttribute(aOrd, 1));
+  g.setAttribute("aReg", new THREE.BufferAttribute(aReg, 1));
+  g.setAttribute("aSig", new THREE.BufferAttribute(aSig, 1));
+  g.setIndex(new THREE.BufferAttribute(idx, 1));
+
+  texW = 128; texH = Math.ceil(m.nReach / texW);
+  texData = new Uint8Array(texW * texH * 4);
+  tex = new THREE.DataTexture(texData, texW, texH, THREE.RGBAFormat);
+  tex.magFilter = tex.minFilter = THREE.NearestFilter;
+  tex.needsUpdate = true;
+
+  mat = new THREE.ShaderMaterial({
+    uniforms: {
+      uData: {value: tex},
+      uTexSize: {value: new THREE.Vector2(texW, texH)},
+      uMix: {value: 0}, uHeight: {value: HEIGHT}, uReg: {value: 1},
+      uUnc: {value: 0}, uMode: {value: 1}
+    },
+    vertexShader: `
+      attribute float aTop, aReach, aOrd, aReg, aSig;
+      uniform sampler2D uData; uniform vec2 uTexSize;
+      uniform float uMix, uHeight;
+      varying float vT, vH, vR, vUp, vO, vS;
+      void main(){
+        vS = aSig;
+        float col = mod(aReach, uTexSize.x);
+        float row = floor(aReach / uTexSize.x);
+        vec2 uv = (vec2(col, row) + 0.5) / uTexSize;
+        vec4 d = texture2D(uData, uv);
+        float h = mix(d.r, d.b, uMix);
+        float t = mix(d.g, d.a, uMix);
+        vH = h; vT = t; vR = aReg; vUp = aTop; vO = aOrd;
+        vec3 p = position;
+        p.z += aTop * h * uHeight;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+      }`,
+    fragmentShader: `
+      precision highp float;
+      varying float vT, vH, vR, vUp, vO, vS;
+      uniform float uReg, uUnc, uMode;
+      // Flood anomaly, diverging about 0.5 = the seasonal normal for that
+      // reach on that date. Below normal runs blue, above runs amber to red.
+      vec3 ramp(float t){
+        vec3 c0 = vec3(0.169, 0.369, 0.659);   // far below normal
+        vec3 c1 = vec3(0.298, 0.608, 0.769);   // below
+        vec3 c2 = vec3(0.431, 0.478, 0.525);   // seasonal normal
+        vec3 c3 = vec3(0.910, 0.639, 0.239);   // above
+        vec3 c4 = vec3(0.839, 0.224, 0.169);   // far above - flood
+        if (t < 0.25) return mix(c0, c1, t / 0.25);
+        if (t < 0.50) return mix(c1, c2, (t - 0.25) / 0.25);
+        if (t < 0.75) return mix(c2, c3, (t - 0.50) / 0.25);
+        return mix(c3, c4, clamp((t - 0.75) / 0.25, 0.0, 1.0));
+      }
+      // Sequential, for "how high is this river running for itself" -- the
+      // quantity that matches an absolute danger threshold.
+      vec3 rampPct(float t){
+        vec3 c0 = vec3(0.129, 0.243, 0.400);
+        vec3 c1 = vec3(0.204, 0.514, 0.678);
+        vec3 c2 = vec3(0.353, 0.741, 0.706);
+        vec3 c3 = vec3(0.937, 0.702, 0.278);
+        vec3 c4 = vec3(0.827, 0.184, 0.145);
+        if (t < 0.35) return mix(c0, c1, t / 0.35);
+        if (t < 0.65) return mix(c1, c2, (t - 0.35) / 0.30);
+        if (t < 0.88) return mix(c2, c3, (t - 0.65) / 0.23);
+        return mix(c3, c4, clamp((t - 0.88) / 0.12, 0.0, 1.0));
+      }
+      void main(){
+        vec3 c = mix(ramp(vT), rampPct(vT), uMode);
+        // vR is the in-Bihar flag: rivers outside the state are context, so
+        // they are desaturated rather than hidden.
+        if (vR < 0.5) c = mix(c, vec3(0.34, 0.38, 0.44), 0.55);
+        // Solid channel: bright at the surface, deepening down the banks.
+        float shade = 0.80 + 0.20 * vUp;
+        float lift = 0.86 + 0.14 * vH;
+        // Trickles stay visible but recede; trunks read at full strength.
+        float a = clamp(0.34 + 0.62 * vH + 0.04 * vO, 0.0, 1.0);
+        if (vR < 0.5) a *= 0.55;
+        // With the uncertainty view on, confidence is carried by the ribbon
+        // itself: well-constrained reaches stay solid, poorly constrained ones
+        // wash out. Headroom alone cannot show this on headwaters, which have
+        // a large sigma but almost no height for it to act on.
+        // vS is confidence in [0,1], fitted from the 26 gauges. Poorly
+        // constrained rivers wash out; well constrained ones stay solid.
+        float conf = clamp(vS, 0.05, 1.0);
+        float k = smoothstep(0.55, 0.98, conf);
+        a *= mix(1.0, 0.18 + 0.82 * k, uUnc);
+        c = mix(c, mix(c, vec3(0.40, 0.44, 0.52), 0.65), uUnc * (1.0 - k));
+        gl_FragColor = vec4(c * shade * lift, a);
+      }`,
+    transparent: true,
+    depthWrite: true,
+    side: THREE.DoubleSide
+  });
+  riverMesh = new THREE.Mesh(g, mat);
+  scene.add(riverMesh);
+
+  // Uncertainty band. It sits ENTIRELY ABOVE the solid ribbon -- from the
+  // routed value up to exp(+sigma) -- rather than spanning the whole interval.
+  // Drawing the full low-to-high span washed the ribbon out and made both
+  // unreadable; as headroom, the ribbon stays crisp and the band's thickness
+  // is still a direct read of how uncertain that reach is. Because height is a
+  // power law in discharge, h(Q*k) = h*k^p, so it needs no extra frame data.
+  bandMat = new THREE.ShaderMaterial({
+    uniforms: {
+      uData: {value: tex},
+      uTexSize: {value: new THREE.Vector2(texW, texH)},
+      uMix: {value: 0}, uHeight: {value: HEIGHT}, uExp: {value: m.heightExp}
+    },
+    vertexShader: `
+      attribute float aTop, aReach, aSig;
+      uniform sampler2D uData; uniform vec2 uTexSize;
+      uniform float uMix, uHeight, uExp;
+      varying float vSpan, vUp;
+      void main(){
+        float col = mod(aReach, uTexSize.x);
+        float row = floor(aReach / uTexSize.x);
+        vec4 d = texture2D(uData, (vec2(col,row)+0.5)/uTexSize);
+        float h = mix(d.r, d.b, uMix);
+        float hi = min(h * exp(aSig * uExp), 1.0);
+        vSpan = hi - h; vUp = aTop;
+        vec3 p = position;
+        p.z += mix(h, hi, aTop) * uHeight;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+      }`,
+    fragmentShader: `
+      precision highp float;
+      varying float vSpan, vUp; 
+      void main(){
+        // Both the fill and the ceiling rule scale with how much headroom
+        // there actually is. Without that, every capillary draws a full-bright
+        // ceiling and the map disappears under a white web: a headwater has a
+        // large sigma but almost no height for it to act on.
+        float mag = clamp(vSpan * 9.0, 0.0, 1.0);
+        float edge = smoothstep(0.80, 1.0, vUp) * mag;
+        float fill = clamp(vSpan * 2.6, 0.0, 0.22) * (1.0 - 0.45 * vUp);
+        float a = clamp(fill + edge * 0.70, 0.0, 0.72);
+        vec3 c = mix(vec3(0.62, 0.74, 0.94), vec3(0.90, 0.95, 1.0), edge);
+        gl_FragColor = vec4(c, a);
+      }`,
+    transparent: true, depthWrite: false, side: THREE.DoubleSide
+  });
+  bandMesh = new THREE.Mesh(g, bandMat);
+  bandMesh.visible = false;
+  bandMesh.matrixAutoUpdate = false;      // off until asked for
+  bandMesh.renderOrder = 2;
+  // band mesh not added: Bihar has confidence, not an error magnitude
+}
+
+function buildOutlines(){
+  const m = D.meta;
+  const mk = (rings, color, op, z) => {
+    const grp = new THREE.Group();
+    rings.forEach(r => {
+      const pts = r.map(([nx, ny]) => {
+        const [wx, wy] = toWorld(nx, ny, m);
+        return new THREE.Vector3(wx, wy, elevAtN(nx, ny, m) + z);
+      });
+      const g = new THREE.BufferGeometry().setFromPoints(pts);
+      grp.add(new THREE.Line(g, new THREE.LineBasicMaterial(
+        {color, transparent: true, opacity: op})));
+    });
+    scene.add(grp); return grp;
+  };
+  basinGroup = mk(m.basins || [], 0x5C7FB0, 0.55, 0.10);
+  stateGroup = mk(m.state || [], 0x8AA6CE, 0.85, 0.14);
+
+  // Gauge stations: a vertical pin at each, colored live by that day's
+  // reading against the station's own warning and severe thresholds.
+  damGroup = new THREE.Group();
+  gaugePins = [];
+  (m.gauges || []).forEach((g, gi) => {
+    const [wx, wy] = toWorld(g.x, g.y, m);
+    const zb = elevAtN(g.x, g.y, m);
+    // Most stations sit along the Ganges corridor, so equal-height pins put
+    // every label in one band. Staggering the height fans them apart.
+    const hgt = 2.4 + (gi % 8) * 2.6;
+    const geo = new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(wx, wy, zb), new THREE.Vector3(wx, wy, zb + hgt)]);
+    const mt = new THREE.LineBasicMaterial({color: 0x9FB2C6, transparent: true,
+                                            opacity: 0.9});
+    const ln = new THREE.Line(geo, mt);
+    damGroup.add(ln);
+    gaugePins.push({g, mat: mt, wx, wy, zb, hgt});
+  });
+  scene.add(damGroup);
+  window.__GAUGES__ = gaugePins;
+}
+
+function buildLabels(){
+  const box = $("#labels");
+  D.meta.labels.slice().sort((a, b) => b.da - a.da).slice(0, 11).forEach(l => {
+    const e = document.createElement("div");
+    e.className = "rlab";
+    e.textContent = l.name.replace(/ River$/, "");
+    const [wx, wy] = toWorld(l.x, l.y, D.meta);
+    e._p = new THREE.Vector3(wx, wy, elevAtN(l.x, l.y, D.meta) + 3.2);
+    box.appendChild(e); labelEls.push(e);
+  });
+  (D.meta.gauges || []).forEach((g, i) => {
+    const e = document.createElement("div");
+    e.className = "dlab"; e.dataset.gi = i;
+    const [wx, wy] = toWorld(g.x, g.y, D.meta);
+    const hgt = 2.4 + (i % 8) * 2.6;
+    e._p = new THREE.Vector3(wx, wy, elevAtN(g.x, g.y, D.meta) + hgt + 0.7);
+    box.appendChild(e); damEls.push(e);
+  });
+}
+
+/* ---------- per-frame data upload ---------- */
+function upload(f0, f1, mix){
+  const {flow, meta} = D, nR = meta.nReach;
+  const temp = colourMode === "pct" ? D.pct : D.temp;
+  const o0 = f0 * nR, o1 = f1 * nR;
+  for (let i = 0; i < nR; i++){
+    const j = i * 4;
+    texData[j]     = flow[o0 + i];
+    texData[j + 1] = temp[o0 + i];
+    texData[j + 2] = flow[o1 + i];
+    texData[j + 3] = temp[o1 + i];
+  }
+  tex.needsUpdate = true;
+  mat.uniforms.uMix.value = mix;
+}
+
+// Color every pin by that day's reading against its own thresholds, and put
+// the station id plus the level in its label. Stations with no reading for the
+// date (the record is monsoon-months only) go dim and say so.
+function updateGauges(f){
+  if (!window.__GAUGES__) return;
+  const els = damEls;
+  window.__GAUGES__.forEach((p, i) => {
+    const v = p.g.level[f];
+    let col = 0x5A6675, txt = p.g.id + "  --";
+    if (v != null){
+      if (v >= p.g.extreme){ col = 0xE03A2A; }
+      else if (v >= p.g.danger){ col = 0xE8791F; }
+      else if (v >= p.g.warn){ col = 0xE8B33D; }
+      else { col = 0x86D2E0; }
+      txt = p.g.id + "  " + v.toFixed(2) + " m";
+      if (v >= p.g.warn) txt += "  \u25B2";
+    }
+    p.mat.color.setHex(col);
+    p.mat.opacity = v == null ? 0.35 : 0.95;
+    const e = els[i];
+    if (e){ e.textContent = txt; e.style.color = "#" + col.toString(16).padStart(6, "0"); }
+  });
+}
+
+function readout(f){
+  const m = D.meta;
+  const d = new Date(m.dates[f] + "T12:00:00");
+  $("#date").textContent = d.toLocaleDateString("en-US",
+    {month: "long", day: "numeric", year: "numeric"});
+  // Share of Bihar's river LENGTH (reaches >= 500 km2) in its highest 10% of days
+  // vs 1991-2020 (best statewide match to the gauges, rho 0.86; see METRICS.md),
+  // computed in build_web.py from every reach, not just the drawn ones.
+  const fl = m.bihar.p90[f];
+  const qv = $("#qv");
+  qv.textContent = Math.round(fl) + "%";
+  qv.style.color = fl >= 50 ? "#D32F25" : fl >= 20 ? "#EFB347" : "#5ABDB4";
+  // Gauges: always shown, out of all stations, so the readout never blinks.
+  let n = 0;
+  (m.gauges || []).forEach(g => { const v = g.level[f]; if (v != null && v >= g.warn) n++; });
+  const tv = $("#tv");
+  tv.textContent = n + " / " + (m.nGauges || (m.gauges || []).length);
+  tv.style.color = n ? "#E8B33D" : "#6E7A86";
+  // Seven largest rivers: length-weighted median percentile along each one's
+  // Bihar stretch, and whether most of that stretch is above its 2-year flood.
+  const box = $("#rivers");
+  if (box && m.rivers){
+    if (!box._rows){
+      box._rows = m.rivers.map(r => {
+        const row = document.createElement("div"); row.className = "rv";
+        row.innerHTML = '<span class="rvn"></span><span class="rvb"><i></i></span><span class="rvw"></span>';
+        row.querySelector(".rvn").textContent = r.name;
+        box.appendChild(row); return row;
+      });
+    }
+    m.rivers.forEach((r, k) => {
+      const p = r.pct[f], row = box._rows[k];
+      const i = row.querySelector("i");
+      i.style.width = Math.max(p, 2) + "%";
+      i.style.background = pctColour(p / 100);
+      const flood = r.flood[f] >= 50;
+      row.querySelector(".rvw").textContent = flood ? "in flood" : LEVEL(p);
+      row.classList.toggle("fl", flood);
+    });
+  }
+  updateGauges(f);
+  drawSpark(f);
+}
+
+// CPU copy of the shader's rampPct, for the river bars.
+function pctColour(t){
+  const S = [[0,[33,62,102]],[.35,[52,131,173]],[.65,[90,189,180]],[.88,[239,179,71]],[1,[211,47,37]]];
+  for (let k = 1; k < S.length; k++){
+    if (t <= S[k][0]){
+      const [a, ca] = S[k-1], [b, cb] = S[k], u = (t - a) / (b - a);
+      return "rgb(" + ca.map((c, j) => Math.round(c + (cb[j] - c) * u)).join(",") + ")";
+    }
+  }
+  return "rgb(211,47,37)";
+}
+
+/* ---------- timeline ---------- */
+// Bottom strip: % of Bihar's river length in its highest 10% of days, per frame,
+// with a labeled y-axis and year ticks so the line can be read on its own.
+function drawSpark(cur){
+  const c = $("#spark"), m = D.meta;
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  const w = c.clientWidth, h = c.clientHeight;
+  c.width = w * dpr; c.height = h * dpr;
+  const x = c.getContext("2d"); x.scale(dpr, dpr); x.clearRect(0, 0, w, h);
+  const q = m.bihar.p90;
+  const top = niceMax(Math.max(...q));
+  const L = 38, R = 4, T = 3, B = 12;              // plot margins (px)
+  const pw = w - L - R, ph = h - T - B;
+  const px = i => L + (i / (q.length - 1)) * pw;
+  const py = v => T + ph - (v / top) * ph;
+
+  x.font = "9px 'IBM Plex Mono', monospace"; x.fillStyle = "#6B7488";
+  x.textAlign = "right"; x.textBaseline = "middle";
+  [0, top / 2, top].forEach(v => {
+    x.fillText(Math.round(v) + "%", L - 5, py(v));
+    x.beginPath(); x.moveTo(L, py(v)); x.lineTo(w - R, py(v));
+    x.strokeStyle = "rgba(120,135,160,.18)"; x.lineWidth = 1; x.stroke();
+  });
+  x.textAlign = "center"; x.textBaseline = "top";
+  let yr = null;
+  m.dates.forEach((d, i) => { const y = d.slice(0, 4);
+    if (y !== yr){ yr = y;
+      x.textAlign = i ? "center" : "left"; x.fillText(y, px(i), T + ph + 2); } });
+
+  x.beginPath(); x.moveTo(px(0), py(0));
+  q.forEach((v, i) => x.lineTo(px(i), py(v)));
+  x.lineTo(px(q.length - 1), py(0)); x.closePath();
+  x.fillStyle = "rgba(214,57,43,.28)"; x.fill();
+  x.beginPath(); q.forEach((v, i) => i ? x.lineTo(px(i), py(v)) : x.moveTo(px(i), py(v)));
+  x.strokeStyle = "rgba(230,140,120,.85)"; x.lineWidth = 1; x.stroke();
+
+  x.beginPath(); x.moveTo(px(cur), T); x.lineTo(px(cur), T + ph);
+  x.strokeStyle = "rgba(230,234,242,.6)"; x.lineWidth = 1; x.stroke();
+  x.beginPath(); x.arc(px(cur), py(q[cur]), 2.6, 0, 7);
+  x.fillStyle = "#E6EAF2"; x.fill();
+}
+function niceMax(v){
+  for (const s of [10, 20, 25, 40, 50, 60, 80, 100]) if (v <= s) return s;
+  return 100;
+}
+
+/* ---------- loop ---------- */
+function draw(){
+  const e = orbit.el, r = orbit.dist;
+  camera.position.set(
+    Math.sin(orbit.az) * Math.cos(e) * r + orbit.tx,
+    -Math.cos(orbit.az) * Math.cos(e) * r + orbit.ty,
+    Math.sin(e) * r);
+  camera.up.set(0, 0, 1);
+  camera.lookAt(orbit.tx, orbit.ty, HEIGHT * 0.22);
+  renderer.render(scene, camera);
+  placeLabels();
+}
+
+function tick(now){
+  requestAnimationFrame(tick);
+  const dt = Math.min((now - last) / 1000, 0.1); last = now;
+  const nF = D.meta.nFrames;
+  if (playing){
+    acc += dt * SPEED * SPEEDS[speedIdx];
+    while (acc >= 1){ acc -= 1; frame = (frame + 1) % nF; readout(frame); }
+  }
+  upload(frame, (frame + 1) % nF, playing ? acc : 0);
+  if (bandMat) bandMat.uniforms.uMix.value = mat.uniforms.uMix.value;
+  draw();
+}
+
+/* ---------- label placement ---------- */
+const _v = new THREE.Vector3();
+let _placeTick = 0;
+function placeLabels(force){
+  if (!force && (_placeTick++ % 3) !== 0) return;   // 20fps is plenty for text
+  const st = $("#stage");
+  const W = st.clientWidth, H = st.clientHeight;
+  const taken = [];
+  const fits = (x, y, w) => {
+    for (const t of taken)
+      if (Math.abs(t.x - x) < (t.w + w) / 2 + 8 && Math.abs(t.y - y) < 15)
+        return false;
+    return true;
+  };
+  const run = (els, on, pad) => {
+    for (const el of els){
+      if (!on){ el.classList.remove("on"); continue; }
+      _v.copy(el._p).project(camera);
+      const x = (_v.x + 1) / 2 * W, y = (-_v.y + 1) / 2 * H;
+      const w = el._w || (el._w = el.offsetWidth || 70);
+      const vis = _v.z < 1 && x > pad && x < W - pad && y > 90 && y < H - 120
+                  && fits(x, y, w);
+      el.classList.toggle("on", vis);
+      if (vis){
+        el.style.left = x + "px"; el.style.top = y + "px";
+        taken.push({x, y, w});
+      }
+    }
+  };
+  const runTight = (els, on, pad) => {
+    for (const el of els){
+      if (!on){ el.classList.remove("on"); continue; }
+      _v.copy(el._p).project(camera);
+      const x = (_v.x + 1) / 2 * W, y = (-_v.y + 1) / 2 * H;
+      const vis = _v.z < 1 && x > pad && x < W - pad && y > 70 && y < H - 100;
+      el.classList.toggle("on", vis);
+      if (vis){ el.style.left = x + "px"; el.style.top = y + "px"; }
+    }
+  };
+  run(labelEls, showLabels, 60);
+  // Gauge labels are the point of the layer, so they are placed with a much
+  // smaller exclusion box than river names -- overlapping slightly is better
+  // than silently dropping stations the reader is looking for.
+  runTight(damEls, showDams, 24);
+}
+
+/* ---------- input ---------- */
+function wire(){
+  const stage = $("#stage"), cv = $("#gl");
+  let drag = false, lx = 0, ly = 0;
+  cv.addEventListener("pointerdown", e => {
+    drag = true; lx = e.clientX; ly = e.clientY; cv.setPointerCapture(e.pointerId);
+  });
+  cv.addEventListener("pointermove", e => {
+    if (!drag) return;
+    orbit.az += (e.clientX - lx) * 0.005;
+    orbit.el = Math.max(0.10, Math.min(1.45, orbit.el + (e.clientY - ly) * 0.004));
+    orbit.touched = true;
+    lx = e.clientX; ly = e.clientY;
+  });
+  const stop = e => { drag = false; };
+  cv.addEventListener("pointerup", stop);
+  cv.addEventListener("pointercancel", stop);
+  cv.addEventListener("wheel", e => {
+    e.preventDefault();
+    orbit.dist = Math.max(55, Math.min(340, orbit.dist * (1 + e.deltaY * 0.0012)));
+  }, {passive: false});
+
+  const pb = $("#play");
+  pb.addEventListener("click", () => {
+    playing = !playing;
+    pb.setAttribute("aria-label", playing ? "Pause animation" : "Play animation");
+    pb.innerHTML = playing
+      ? '<svg width="11" height="12" viewBox="0 0 11 12" fill="currentColor" aria-hidden="true"><rect x="0" y="0" width="3.4" height="12" rx="1"></rect><rect x="6.6" y="0" width="3.4" height="12" rx="1"></rect></svg>'
+      : '<svg width="11" height="12" viewBox="0 0 11 12" fill="currentColor" aria-hidden="true"><path d="M1 0.6 L10.4 6 L1 11.4 Z"></path></svg>';
+  });
+
+  const col = $("#tcol");
+  col.addEventListener("click", () => {
+    colourMode = colourMode === "pct" ? "season" : "pct";
+    const isPct = colourMode === "pct";
+    col.textContent = isPct ? "Compare with: all days" : "Compare with: time of year";
+    mat.uniforms.uMode.value = 1;          // both modes are percentiles
+    $("#lgl0").textContent = LEG[colourMode][0];
+    $("#lgl1").textContent = LEG[colourMode][2];
+    $("#lgt").textContent = isPct
+      ? "Flow vs. " + D.meta.baseline + " normal"
+      : "Flow vs. " + D.meta.baseline + " normal for the date";
+    upload(frame, (frame + 1) % D.meta.nFrames, 0);
+    readout(frame); draw();
+  });
+
+  const spd = $("#tspd");
+  const fmtSpeed = v => (v < 1 ? String(v) : String(v)) + "\u00d7";
+  spd.addEventListener("click", () => {
+    speedIdx = (speedIdx + 1) % SPEEDS.length;
+    spd.textContent = fmtSpeed(SPEEDS[speedIdx]);
+    // Carry over any part-frame so changing speed never jumps the animation.
+    acc = Math.min(acc, 0.999);
+  });
+
+  const track = $("#track");
+  const scrub = e => {
+    const r = track.getBoundingClientRect();
+    const t = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+    frame = Math.round(t * (D.meta.nFrames - 1)); acc = 0; readout(frame);
+  };
+  track.addEventListener("pointerdown", e => {
+    track.setPointerCapture(e.pointerId); scrub(e);
+    track._on = true; playing = false;
+    $("#play").innerHTML = '<svg width="11" height="12" viewBox="0 0 11 12" fill="currentColor" aria-hidden="true"><path d="M1 0.6 L10.4 6 L1 11.4 Z"></path></svg>';
+  });
+  track.addEventListener("pointermove", e => { if (track._on) scrub(e); });
+  track.addEventListener("pointerup", () => track._on = false);
+
+  const tog = (id, fn) => {
+    const b = $(id);
+    b.addEventListener("click", () => {
+      const on = b.getAttribute("aria-pressed") !== "true";
+      b.setAttribute("aria-pressed", String(on)); fn(on);
+    });
+  };
+  tog("#tdam", on => {
+    showDams = on; damGroup.visible = on;
+    placeLabels(true);            // paused toggles must update immediately
+  });
+  tog("#tbas", on => {
+    showBasins = on;
+    basinGroup.visible = on;
+    // Swap watershed tints for a neutral ground so relief can be read alone.
+    const g = terrainMesh.geometry, col = g.attributes.color;
+    const src = on ? terrainColors : terrainNeutral;
+    col.array.set(src); col.needsUpdate = true;
+  });
+  tog("#triv", on => {
+    showRivers = on; riverMesh.visible = on;
+    bandMesh.visible = on && showBand;
+  });
+  tog("#tunc", on => {
+    showBand = on;
+    if (bandMesh) bandMesh.visible = false;   // no error band exists here
+    mat.uniforms.uUnc.value = on ? 1 : 0;
+  });
+
+  addEventListener("resize", resize);
+}
+
+function resize(){
+  const s = $("#stage");
+  const w = s.clientWidth, h = s.clientHeight;
+  // Pixel ratio first: setPixelRatio re-runs setSize internally.
+  renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
+  renderer.setSize(w, h, true);
+  camera.aspect = w / h; camera.updateProjectionMatrix();
+
+  // A tall, narrow window sees the ground plane almost edge-on, so raise the
+  // camera; a wide window can afford the flatter, more dramatic angle.
+  if (!orbit.touched)
+    orbit.el = w / h < 1.05 ? 1.14 : (w / h < 1.6 ? 1.06 : 0.99);
+
+  // Fit the state to the viewport: a narrow window needs to pull back further
+  // because the horizontal field of view shrinks with aspect.
+  if (D){
+    const m = D.meta;
+    const mw = (m.bbox[2] - m.bbox[0]) / m.span * SIZE;
+    const mh = (m.bbox[3] - m.bbox[1]) / m.span * SIZE;
+    const vfov = camera.fov * Math.PI / 180;
+    const hfov = 2 * Math.atan(Math.tan(vfov / 2) * camera.aspect);
+    // Seen from elevation e, the ground plane foreshortens to mh*sin(e) on the
+    // screen's vertical axis, while the ribbons add HEIGHT*cos(e) above it.
+    // Terrain here rises far higher than any ribbon -- the Himalaya reaches
+    // ~24 world units against the plains' ~2 -- so the vertical extent the
+    // camera has to clear is set by the mountains, not the rivers.
+    const tMax = Math.log1p(Math.max(m.terrain.zmax, 1) / ZREF) * EXAG;
+    const vExt = mh * Math.sin(orbit.el) +
+                 (Math.max(tMax, HEIGHT) + HEIGHT * 0.5) * Math.cos(orbit.el);
+    const need = Math.max((mw / 2) / Math.tan(hfov / 2),
+                          (vExt / 2) / Math.tan(vfov / 2));
+    const next = Math.max(100, Math.min(need * 1.06, 400));
+    if (Math.abs(next - fitDist) > 0.5){
+      orbit.dist *= next / fitDist; fitDist = next;
+    }
+    drawSpark(frame);
+  }
+}
+
+/* ---------- boot ---------- */
+async function boot(){
+  const fill = $("#pfill");
+  fill.style.width = "22%";
+  const raw = await inflate(window.__CTDATA__);
+  fill.style.width = "58%";
+  $("#lmsg").textContent = "Building 9,308 ribbons";
+  await new Promise(r => setTimeout(r, 40));
+  D = unpack(raw);
+
+  renderer = new THREE.WebGLRenderer({canvas: $("#gl"), antialias: true});
+  renderer.setClearColor(0x070A11, 0);
+  scene = new THREE.Scene();
+  camera = new THREE.PerspectiveCamera(38, 1, 0.5, 2000);
+
+  buildTerrain(); buildRibbons(); buildOutlines(); buildLabels();
+  fill.style.width = "100%";
+  resize(); wire(); readout(0);
+  upload(0, 1, 0); draw();
+  setTimeout(() => $("#load").classList.add("done"), 260);
+  // Repaint when the tab becomes visible again, since a backgrounded tab
+  // receives no animation frames while it is hidden.
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden){ last = performance.now(); draw(); }
+  });
+  const refit = () => { fitDist = 1e-6; resize(); };
+  // Used by capture.js for the video; the page itself keeps the Basins toggle.
+  const videoStyle = () => {
+    basinGroup.visible = false;
+    const col = terrainMesh.geometry.attributes.color;
+    col.array.set(terrainPlain); col.needsUpdate = true;
+    stateGroup.children.forEach(l => { l.material.color.setHex(0xF2F4F8); l.material.opacity = 1; });
+  };
+  window.__DBG = {videoStyle, refit, draw, upload, readout, orbit, D, camera, renderer, resize,
+                  set frame(v){ frame = v; }, get frame(){ return frame; },
+                  set playing(v){ playing = v; }};
+  last = performance.now();
+  requestAnimationFrame(tick);
+}
+
+if (!window.DecompressionStream){
+  $("#lmsg").textContent = "This browser can't unpack the data";
+} else {
+  boot().catch(e => { $("#lmsg").textContent = "Failed: " + e.message;
+                      console.error(e); });
+}
+})();
+</script>

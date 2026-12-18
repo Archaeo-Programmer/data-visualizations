@@ -1,0 +1,12 @@
+numpy
+pandas
+pyarrow
+geopandas
+shapely
+scipy
+rasterio
+xarray
+netCDF4
+requests
+cdsapi
+matplotlib

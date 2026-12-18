@@ -1,0 +1,119 @@
+BIHAR MAJOR RIVERS - HOW TO RUN
+================================
+
+What the script does
+--------------------
+make_bihar_rivers.py builds a simple line layer of 21 major rivers in and
+around Bihar, India. It does this in five steps:
+  1. It starts from the HydroRIVERS v1.0 (Asia) centerlines, which are clean
+     but have no river names.
+  2. It matches each river to its named line in India-WRIS (WRIS_Rivers.parquet).
+  3. It follows each river's main channel downstream until it meets the river
+     it flows into.
+  4. It extends each river upstream along its largest headwater stream
+     (into Nepal, Uttar Pradesh and Jharkhand).
+  5. It clips everything to a map area of about 82.9-88.7 E, 23.8-27.95 N.
+
+
+Requirements
+------------
+Python 3 with these packages:
+    geopandas (with pyogrio), shapely 2.x, pandas, numpy, matplotlib, pyarrow
+
+To install them with conda:
+    conda install -c conda-forge geopandas pyogrio shapely pyarrow matplotlib
+
+Or with pip:
+    pip install geopandas pyogrio shapely pyarrow matplotlib
+
+
+Input files the script expects
+------------------------------
+In the "India Water" folder (the folder that contains Bihar_Major_Rivers):
+    WRIS_Rivers.parquet
+    HydroRIVERS_v10_as.gdb/HydroRIVERS_v10_as.gdb
+
+In the Bihar_Major_Rivers folder (the same folder as this file):
+    bihar_boundary.geojson
+        This is the Bihar state outline, from the geoBoundaries IND ADM1
+        simplified file:
+        https://github.com/wmgeolab/geoBoundaries/raw/main/releaseData/gbOpen/IND/ADM1/geoBoundaries-IND-ADM1_simplified.geojson
+
+The script finds these files through the variable W near the top:
+    W="/path/to/India Water"
+If you move the folder or run the script on another computer, change W to the
+new location.
+
+
+How to run
+----------
+In Terminal:
+
+    cd "/path/to/India Water/Bihar_Major_Rivers"
+    python3 make_bihar_rivers.py
+
+It takes about 1-2 minutes, mostly to read HydroRIVERS. While it runs it
+prints one line per river with its length, its length inside Bihar, and the
+river it joins.
+
+
+Outputs (written to Bihar_Major_Rivers/)
+----------------------------------------
+    bihar_major_rivers.geojson   The river lines (WGS84 / EPSG:4326)
+    bihar_major_rivers.shp       The same data as a shapefile (.shp/.shx/.dbf/.prj/.cpg)
+    preview.png                  A quick map to check the result
+
+Each run overwrites the previous outputs.
+
+Attribute fields:
+    name       River name
+    rank       1 = main rivers (Ganga, Kosi, Gandak, Ghaghara, Son)
+               2 = other major rivers (Burhi Gandak, Bagmati, Kamla, Mahananda,
+                   Punpun, Phalgu, Kiul, Karmanasa)
+               3 = smaller tributaries (Bhutahi Balan, Kankai, North Koel,
+                   Batane, Madar, Barnar, Chandan, Barakar)
+    joins      The river it flows into (blank if it leaves the map area)
+    len_km     Length within the map area
+    bihar_km   Length inside Bihar (with a 5 km buffer)
+    dis_cms    Mean flow in m3/s, from HydroRIVERS
+               (the shapefile shortens field names to 10 characters)
+
+
+Adding or removing rivers
+-------------------------
+Edit the "spec" list near the top of the script. Each entry looks like this:
+
+    ('Output Name', ['WRIS name 1', 'WRIS name 2'], rank)
+
+- 'Output Name' is the name that goes in the output's name field.
+- The list in brackets holds the exact rivname value(s) used in
+  WRIS_Rivers.parquet.
+- rank is 1, 2 or 3.
+- The order of the list matters. A tributary has to come after the river it
+  flows into, so that the tracing stops where they meet.
+
+To look up WRIS names in an area, run this in Python:
+    import geopandas as gpd
+    g = gpd.read_parquet("WRIS_Rivers.parquet", bbox=(83, 24, 88.5, 28))
+    print(sorted(g.rivname.dropna().unique()))
+
+To keep only Bihar, change VIEW (the map area), or clip the output afterwards
+with bihar_boundary.geojson, for example in QGIS (Vector > Geoprocessing > Clip).
+
+
+Special cases built into the script
+-----------------------------------
+- Kamla: WRIS has a second "Kamla" in eastern Bihar, east of 87.0 E. The
+  script leaves it out.
+- Phalgu (also spelled Falgu): the script follows its lower course east,
+  parallel to the Ganga, along the channels WRIS calls Mohana, Mohani,
+  Dhanahiya and Harohar, to where it joins the Kiul near Lakhisarai.
+- Punpun: HydroRIVERS sends the Punpun into the Mohani channel. The script
+  stops it near Fatuha, where WRIS ends it, and adds a straight connector of
+  about 10 km to the HydroRIVERS Ganga.
+- Mahananda: WRIS has no "Fulahar". The Fulahar on some maps appears to be a
+  branch of the Mahananda.
+
+Accuracy: HydroRIVERS is built from roughly 500 m resolution data, so this
+layer is meant for maps at state or regional scale, not for precise channel
+locations.

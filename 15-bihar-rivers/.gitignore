@@ -1,0 +1,14 @@
+# Inputs and intermediates are rebuilt by the pipeline (several GB)
+data/raw/
+data/interim/
+data/processed/*.npy
+data/processed/*.parquet
+data/processed/*.gpkg
+# Render output
+out/frames*/
+out/bihar.bin.gz
+out/bihar.html
+out/bihar_capture.html
+out/*.mp4
+__pycache__/
+.DS_Store

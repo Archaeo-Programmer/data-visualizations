@@ -1,0 +1,358 @@
+<div id="stage">
+  <canvas id="gl"></canvas>
+  <div id="labels"></div>
+
+  <div id="head">
+    <h1>Every river in <em>Bihar</em></h1>
+    <p>Daily discharge on 5,738 river reaches, 2022&ndash;2026. Each ribbon
+       stands as tall as that day's flow and is colored by how that flow
+       compares with the river's own 30-year normal, 1991&ndash;2020.
+       Terrain runs north to the Himalayan front the water falls from. Height
+       and relief exaggerated.</p>
+  </div>
+
+  <div id="readout">
+    <div id="date">&mdash;</div>
+    <div id="stats">
+      <div class="stat"><b id="qv">&mdash;</b><span>of Bihar's rivers at very high levels</span></div>
+      <div class="stat sub"><span>in its highest 10% of days, 1991&ndash;2020 &middot; rivers &ge; 500&nbsp;km&#178;</span></div>
+      <div class="stat"><b id="tv">&mdash;</b><span>gauges at or above warning</span></div>
+      <div class="stat sub"><span>observed Jun&ndash;Oct 2022&ndash;25 only</span></div>
+    </div>
+    <div id="rivers" aria-label="Seven largest rivers"><div class="rvh">Largest rivers, Bihar stretch</div></div>
+  </div>
+
+  <div id="deck">
+    <div id="tracklab">% of Bihar's rivers at very high levels</div>
+    <div id="track"><canvas id="spark"></canvas></div>
+    <div id="bar">
+      <button id="play" aria-label="Pause animation">
+        <svg width="11" height="12" viewBox="0 0 11 12" fill="currentColor"
+             aria-hidden="true"><rect x="0" y="0" width="3.4" height="12"
+             rx="1"></rect><rect x="6.6" y="0" width="3.4" height="12"
+             rx="1"></rect></svg>
+      </button>
+      <button class="tog" id="tspd" aria-label="Playback speed">1&times;</button>
+      <button class="tog" id="tcol">Compare with: all days</button>
+      <button class="tog" id="triv" aria-pressed="true">Rivers</button>
+      <button class="tog" id="tbas" aria-pressed="true">Basins</button>
+      <button class="tog" id="tdam" aria-pressed="true">Gauges</button>
+      <button class="tog" id="tunc" aria-pressed="false">Uncertainty</button>
+      <div id="legend">
+        <span class="lgl" id="lgt">Flow vs. 1991&ndash;2020 normal</span>
+        <span class="lgl" id="lgl0">lowest</span>
+        <div id="ramp" role="img" aria-label="Color scale"></div>
+        <span class="lgl" id="lgl1">top 10%</span>
+      </div>
+    </div>
+  </div>
+
+  <div id="load"><div>
+    <p id="lmsg">Loading four monsoons</p>
+    <div id="pbar"><div id="pfill"></div></div>
+  </div></div>
+</div>
+
+<main>
+  <p class="eyebrow">Why this is built differently</p>
+  <h2>The model that failed for Connecticut is the right one here</h2>
+  <p>A companion map of Connecticut rejected <strong>GloFAS</strong> &mdash; the
+     global flood model on a 5&nbsp;km grid &mdash; because it is calibrated
+     only on basins above 500&nbsp;km&#178;, and just 11 of Connecticut's 72
+     gaged basins clear that floor. Bihar is the opposite case. It has
+     <strong>1,381 reaches above that floor inside the state</strong> &mdash;
+     3,215 across the whole modeled network &mdash; the Ganges alone drains
+     941,650&nbsp;km&#178;, and there is no open Indian gage network to build
+     from instead. So here GloFAS is not a compromise; it is the correct
+     source.</p>
+  <p>Two further things flip, and both were measured rather than assumed. The
+     Connecticut method converts gages to runoff, interpolates that field, and
+     accumulates it downstream. In Bihar <strong>specific discharge spans
+     111&times;</strong> between the tenth and ninetieth percentile, because
+     Himalayan rivers carrying snowmelt from hundreds of kilometers upstream sit
+     beside local monsoon-only streams. There is no smooth runoff field to
+     interpolate: rebuilding a held-out anchor that way gives a median
+     Nash&ndash;Sutcliffe efficiency of <strong>&minus;0.24</strong>, with 57%
+     of anchors scoring below zero &mdash; worse than simply predicting the
+     mean. And GloFAS already routes: cross-correlating the Ganges upstream
+     against downstream through Bihar gives a best lag of <strong>two
+     days</strong> (r&nbsp;=&nbsp;0.93). Adding travel-time routing on top
+     would double-count it.</p>
+  <p>So each reach takes the discharge of its own GloFAS cell, directly.</p>
+
+  <p class="eyebrow">Ground truth</p>
+  <h2>Checked against 26 gauges</h2>
+  <p>Every ribbon comes from a global model, so the question is whether that
+     model is right about Bihar. Twenty-six Bihar water-level stations covering
+     the 2022&ndash;2025 monsoons, each with its official warning and severe
+     thresholds, give the first answer. The gauges record <em>stage</em> in
+     meters rather than discharge, so the comparison is by rank &mdash; stage
+     and discharge rise together at a fixed station even though the relation is
+     not linear.</p>
+  <div class="figs">
+    <div class="fig"><b>0.87</b><span>median Spearman &rho; across 26 stations</span></div>
+    <div class="fig"><b>26/26</b><span>stations above &rho; 0.5; 17 above 0.7</span></div>
+    <div class="fig"><b>1.60&times;</b><span>modeled flow on days a gauge passes its warning level</span></div>
+    <div class="fig"><b>336 m</b><span>median distance from gauge to matched reach</span></div>
+  </div>
+  <p>The pattern inside that number matters more than the number. Skill tracks
+     river size almost exactly as GloFAS's own calibration floor predicts:</p>
+  <div class="tw"><table>
+    <thead><tr><th>Drainage area</th><th>Stations</th><th>Median &rho;</th></tr></thead>
+    <tbody>
+      <tr><td>Above 200,000&nbsp;km&#178;</td><td class="n">8</td><td class="n">0.97</td></tr>
+      <tr><td>50,000 &ndash; 200,000</td><td class="n">3</td><td class="n">0.87</td></tr>
+      <tr><td>5,000 &ndash; 50,000</td><td class="n">10</td><td class="n">0.80</td></tr>
+      <tr><td>Below 5,000&nbsp;km&#178;</td><td class="n">5</td><td class="n">0.64</td></tr>
+    </tbody>
+  </table></div>
+  <div class="note"><p>Correlation between log drainage area and &rho; is
+     <strong>+0.76</strong>. Read the trunk rivers &mdash; the Ganges, Kosi,
+     Gandak, Ghaghara, Sone &mdash; as well constrained, and treat the small
+     tributaries as the weak part of this map. That is the same shape of caveat
+     as the Connecticut version's temperature layer: the thing that looks most
+     finely detailed is the thing least supported.</p></div>
+
+
+  <p class="eyebrow">Does it catch the real floods</p>
+  <h2>Tested against the days the gauges call a flood</h2>
+  <p>Rank correlation says the model tracks each river's shape. A harder
+     question is whether it picks out the specific days a station was at or
+     above its official threshold. Scoring that as an AUC &mdash; the chance a
+     real warning day ranks above a non-warning day, where 0.5 is a coin flip
+     &mdash; over 4,797 warning-or-worse and 2,129 severe station-days:</p>
+  <div class="tw"><table>
+    <thead><tr><th>Test</th><th>Median AUC</th><th>Stations above 0.7</th></tr></thead>
+    <tbody>
+      <tr><td>Flow vs every day &rarr; at or above <strong>warning</strong></td>
+          <td class="n">0.96</td><td class="n">22 of 25</td></tr>
+      <tr><td>Flow vs every day &rarr; at or above <strong>severe</strong></td>
+          <td class="n">0.92</td><td class="n">20 of 22</td></tr>
+      <tr><td>Flow vs time of year &rarr; warning</td>
+          <td class="n">0.73</td><td class="n">16 of 25</td></tr>
+      <tr><td>Flow vs time of year &rarr; severe</td>
+          <td class="n">0.78</td><td class="n">13 of 22</td></tr>
+    </tbody>
+  </table></div>
+  <p>The model is <strong>strong on the events that matter</strong>: ranking
+     each reach's flow against every day puts the gauges' warning days on top
+     in 96% of pairs. (An earlier version of this page quoted 0.71 for the
+     warning level; that test counted days at exactly the warning level, not
+     warning-or-worse, so the two are not comparable.)</p>
+  <div class="note"><p>Comparing with the <em>time of year</em> scores lower,
+     and that is a definition, not a defect: the thresholds are absolute stage
+     levels, so they fire when a river is high in absolute terms, which is what
+     the all-days ranking tracks and what the seasonal ranking deliberately
+     normalizes away. One answers <em>is this river high</em>; the other,
+     <em>is this river unusual for the date</em>.</p></div>
+
+  <p class="eyebrow">What the color means</p>
+  <h2>Two questions, and the map answers whichever you pick</h2>
+  <p>The <strong>Compare with</strong> button switches between them, because
+     the gauges showed they are not interchangeable. Both compare each reach
+     only with itself, against its own <strong>1991&ndash;2020</strong> climate
+     normal &mdash; the WMO standard 30-year period, from the same GloFAS v4
+     model run &mdash; so the Ganges and a headwater are on the same scale
+     without simply restating which is bigger.</p>
+  <p><strong>All days</strong> (the default) ranks today's flow among all
+     10,958 days of that reach's 1991&ndash;2020 record: deep blue for its
+     lowest flows, orange and red for its <strong>highest 10% of
+     days</strong>. Because a ranking is a monotonic transform of discharge
+     within a reach, it inherits raw discharge's skill against the gauge
+     thresholds exactly.</p>
+  <p><strong>Time of year</strong> ranks today's flow only among the same
+     two weeks of the calendar (&plusmn;7&nbsp;days, about 450 days of the
+     30-year record), the convention of the USGS WaterWatch maps: from
+     <em>much below normal</em> through <em>normal</em> to <em>much above
+     normal</em> for the date.</p>
+  <p>The corner number and the strip along the bottom are <strong>the share
+     of Bihar's river length at very high levels</strong>: the kilometers of
+     channel (rivers draining at least 500&nbsp;km&#178;, GloFAS's
+     calibration floor) whose flow is in their highest 10% of days, weighted by
+     length so each kilometer counts once. Weighting by river length follows
+     the flood-extent index of Uhlemann, Thieken &amp; Merz (2010). Of the
+     measures tested, it tracks the share of gauges in warning best
+     (Spearman &rho;&nbsp;0.86, over 610 days). In a normal year it is near
+     zero outside the monsoon, as it should be. The seven largest rivers are
+     listed beside it; a river reads <strong>in flood</strong> when at least
+     half of its Bihar stretch is above its 2-year flood &mdash; the median of
+     its 30 annual peaks, a standard proxy for bankfull flow. That is a strict
+     test: GloFAS flags it on about 5% of gauge warning days but almost never
+     without one.</p>
+  <div class="note"><p><strong>Why the 30-year normal matters.</strong> The
+     earlier version of this map ranked each day only against 2022&ndash;2026,
+     so a river was "high" relative to four monsoons. Against 1991&ndash;2020
+     the recent years read somewhat wetter: Bihar's median reach sits at the
+     57th percentile of its normal rather than the 50th. On
+     <strong>1&nbsp;October&nbsp;2024</strong>, when seven of the eight Ganges
+     mainstem gauges were at or above warning and four read SEVERE, the
+     Ganges was at the <strong>98th percentile</strong> of every day in 30
+     years, and at the 97th for the date &mdash; and 96% of Bihar's large-river
+     length was at very high levels.</p></div>
+
+  <p class="eyebrow">The shape of the land</p>
+  <h2>Why Bihar floods</h2>
+  <p>Inside the state the elevation runs <strong>31 to 324&nbsp;m</strong>, with
+     a median of 61. A short distance north the same terrain model reaches
+     <strong>8,726&nbsp;m</strong>. No single vertical exaggeration serves both,
+     so height here is a power law in elevation, which expands the first hundred
+     meters where all of Bihar's structure lives and compresses the top so the
+     mountain wall still reads as a wall.</p>
+  <p>That contrast is the explanation the map exists to show. An enormous
+     volume of water falls a very long way in a very short horizontal distance,
+     arrives on a plain with almost no gradient, and has nowhere to go.</p>
+
+  <p class="eyebrow">Confidence</p>
+  <h2>Which ribbons the gauges actually support</h2>
+  <p>The <strong>Uncertainty</strong> button fades every river by how well the
+     model is known to track rivers of its size. That is not an error bar: the
+     gauges record stage, so there is no error magnitude in m&#179;/s to put one
+     on. It is the expected rank correlation for a reach of that drainage area,
+     fitted across the 26 stations
+     (&rho;&nbsp;=&nbsp;0.22&nbsp;+&nbsp;0.13&nbsp;log&#8321;&#8320;A,
+     R&#178;&nbsp;0.58) and clamped to the 530&ndash;913,000&nbsp;km&#178; range
+     the gauges actually cover.</p>
+  <p>Turn it on and the capillary network washes out while the Ganges, Kosi,
+     Gandak and Ghaghara stay solid. That is the honest picture of this map:
+     confidence runs from about <strong>0.57</strong> on the smallest drawn
+     reaches to <strong>0.97</strong> on the trunk rivers.</p>
+
+  <p class="eyebrow">Reading it honestly</p>
+  <h2>What this map is not</h2>
+  <p>Discharge is <strong>modeled, never measured</strong>. GloFAS is a global
+     product; the 26 gauges test it but do not correct it. Nothing here is
+     calibrated to Indian observations.</p>
+  <p>HydroRIVERS and GloFAS <strong>disagree about where rivers are</strong>.
+     Sampling GloFAS at a reach's own coordinates put the Ganges in a cell
+     holding 2&nbsp;m&#179;/s while the true mainstem cell, 0.18&nbsp;degrees
+     away, held 12,747. Reaches are matched to the local maximum of the
+     discharge field within a radius that grows with river size; the trunk
+     rivers resolve cleanly and small tributaries are the residual risk.</p>
+  <p>"Normal" is the <strong>1991&ndash;2020</strong> GloFAS v4 reanalysis
+     of the same model, not an observed record. The 2022&ndash;2026 flows come
+     from the Open-Meteo copy of that model run and the normal from the
+     Copernicus archive; on 2022, where the two overlap, they agree to within
+     0.5% on every cell used.</p>
+
+  <p class="eyebrow">Provenance</p>
+  <h2>Every variable, component by component</h2>
+  <p>What each thing on screen is, where it came from, and what checks it has
+     passed. A companion map of Connecticut carries the same table; the two
+     share their rendering and almost none of their hydrology.</p>
+  <div class="tw"><table>
+    <thead><tr><th>On screen</th><th>Variable</th><th>Source &amp; derivation</th><th>Validation</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Ribbon height</strong></td>
+        <td>Daily mean discharge, m&#179;/s</td>
+        <td>GloFAS v4 via the Open-Meteo Flood API, 0.05&deg; grid, 2022-01-01
+            to 2026-08-28. Each reach takes its own GloFAS cell; cells are
+            matched to reaches by local maximum of the discharge field within a
+            radius growing with river size. Height is discharge<sup>0.42</sup>
+            on one fixed scale statewide.</td>
+        <td>Spearman &rho; 0.87 median against 26 gauges; 0.97 above
+            200,000&nbsp;km&#178;, 0.64 below 5,000. Ganges monthly medians
+            1,918&nbsp;m&#179;/s in February against Farakka's observed
+            ~1&ndash;2,000, and 39,627 in September against ~40&ndash;50,000.</td></tr>
+      <tr><td><strong>Color &mdash; all days</strong> <em>(default)</em></td>
+        <td>Rank of that day's flow among every day of the reach's
+            1991&ndash;2020 normal, 0&ndash;1</td>
+        <td>GloFAS v4 (<code>version_4_0</code>, consolidated) 1991&ndash;2020
+            from the Copernicus EWDS, 10,958 days per reach. Weibull plotting
+            position (rank / (n&nbsp;+&nbsp;1)), ties at mid-rank.</td>
+        <td>AUC <strong>0.96</strong> against warning-or-worse, 0.92 against
+            severe, over 4,797 and 2,129 station-days. Identical to raw
+            discharge, since AUC is rank-based.</td></tr>
+      <tr><td><strong>Color &mdash; time of year</strong></td>
+        <td>Rank among the same calendar fortnight of 1991&ndash;2020</td>
+        <td>&plusmn;7&nbsp;day window around the day of year, ~450 values;
+            USGS WaterWatch classes for the words.</td>
+        <td>AUC 0.73 warning, 0.78 severe &mdash; <em>weaker</em>. Answers
+            "unusual for the date", not "dangerously high".</td></tr>
+      <tr><td><strong>Ribbon width</strong></td>
+        <td>Strahler stream order</td>
+        <td>HydroRIVERS <code>ORD_STRA</code>; half-width 0.028 world units at
+            order 1, &times;1.38 per order.</td>
+        <td>Presentational.</td></tr>
+      <tr><td><strong>River network</strong></td>
+        <td>8,034 reaches; 5,738 drawn</td>
+        <td>HydroRIVERS v1.0 (Asia), reaches &ge;50&nbsp;km&#178; upland, drawn
+            above 120&nbsp;km&#178;. Extends into Nepal so rivers are seen
+            descending. Chained into continuous rivers by following
+            <code>NEXT_DOWN</code> from each headwater into the largest
+            tributary at every junction.</td>
+        <td>Ganges upland 941,650&nbsp;km&#178;; 1,381 reaches inside Bihar
+            exceed GloFAS's 500&nbsp;km&#178; calibration floor.</td></tr>
+      <tr><td><strong>Terrain height</strong></td>
+        <td>Elevation, meters</td>
+        <td>Copernicus GLO-90 DEM, meshed at ~540&nbsp;m over 1040&times;960.
+            Height is log(1&nbsp;+&nbsp;z/120)&nbsp;&times;&nbsp;3.05, not
+            linear: Bihar holds 31&ndash;324&nbsp;m while the frame reaches
+            8,726&nbsp;m in Nepal, and no linear scale serves both.</td>
+        <td>Presentational, but the same DEM supplies the elevation each ribbon
+            is seated on.</td></tr>
+      <tr><td><strong>Terrain color</strong></td>
+        <td>Watershed inside Bihar; elevation outside</td>
+        <td>HydroBASINS level 6, 27 units in the state. Outside Bihar a
+            hypsometric ramp runs lowland green through rock to snow.</td>
+        <td>Presentational.</td></tr>
+      <tr><td><strong>Gauge pins</strong></td>
+        <td>Observed stage, meters</td>
+        <td>26 Bihar water-level stations, daily maxima, monsoon months
+            (Jun&ndash;Oct) 2022&ndash;2025, joined to <code>stations.shp</code>
+            for position and thresholds. Colored against each station's own
+            warning / danger / extreme levels.</td>
+        <td>The ground truth everything else is checked against. Median
+            gauge-to-reach offset 336&nbsp;m. Levels are above each station's
+            own datum, so they are <em>not</em> comparable between stations.</td></tr>
+      <tr><td><strong>Uncertainty view</strong></td>
+        <td>Expected rank correlation, 0&ndash;1</td>
+        <td>&rho;&nbsp;=&nbsp;0.22&nbsp;+&nbsp;0.13&nbsp;log&#8321;&#8320;(area),
+            fitted across the 26 gauges, clamped to the
+            530&ndash;913,000&nbsp;km&#178; range they cover.</td>
+        <td>R&#178; 0.58 on 26 points. A confidence ordering, deliberately
+            <em>not</em> an error bar &mdash; stage data yields no error
+            magnitude in m&#179;/s.</td></tr>
+      <tr><td><strong>Corner % and timeline strip</strong></td>
+        <td>% of Bihar's river length in its highest 10% of days</td>
+        <td>In-state reaches &ge;&nbsp;500&nbsp;km&#178;, weighted by reach
+            length (Uhlemann et al. 2010). Computed from every reach, not just
+            those drawn.</td>
+        <td>Spearman &rho; 0.86 with the share of gauges at or above warning
+            (610 days), against 0.81 for the old Bihar-mean and 0.70 for
+            length above the 2-year flood.</td></tr>
+      <tr><td><strong>Largest rivers panel</strong></td>
+        <td>Length-weighted median rank along each river's Bihar stretch;
+            <em>in flood</em> if &ge;&nbsp;half its length is above its 2-year flood</td>
+        <td>Seven largest rivers of the Bihar major-rivers layer (India-WRIS
+            names), matched to HydroRIVERS reaches within 150&nbsp;m. 2-year
+            flood = median of the 30 annual maxima, 1991&ndash;2020.</td>
+        <td>Above the 2-year flood: catches ~5% of gauge warning days, with
+            almost no flags outside one.</td></tr>
+      <tr><td><strong>Gauges at or above warning</strong></td>
+        <td>Count of the 26 stations, shown as N&nbsp;/&nbsp;26</td>
+        <td>Observed readings only, Jun&ndash;Oct 2022&ndash;2025; zero outside
+            those months means no readings, not low rivers.</td>
+        <td>&mdash;</td></tr>
+    </tbody>
+  </table></div>
+  <p><strong>Known to be missing.</strong> Nothing is calibrated to Indian
+     observations &mdash; the gauges test GloFAS but do not correct it. There
+     are no barrage or embankment operations in the model, and Bihar has many.
+     "Normal" is the 1991&ndash;2020 model reanalysis, not observed flow.
+     Small tributaries are the weak part throughout: they carry the least gauge
+     support, the lowest confidence, and the most exposure to the
+     HydroRIVERS/GloFAS misalignment.</p>
+
+  <footer>
+    Discharge: <a href="https://global-flood.emergency.copernicus.eu/">GloFAS</a>
+    via <a href="https://open-meteo.com/">Open-Meteo</a> (2022&ndash;2026) and the
+    <a href="https://ewds.climate.copernicus.eu/">Copernicus EWDS</a> (1991&ndash;2020 normal) &middot;
+    Rivers and basins: <a href="https://www.hydrosheds.org/">HydroSHEDS</a>
+    (HydroRIVERS v1.0, HydroBASINS level 6) &middot;
+    Terrain: <a href="https://spacedata.copernicus.eu/">Copernicus GLO-90</a> &middot;
+    Boundary: GADM 4.1 &middot;
+    Gauges: Bihar water-level network, 2022&ndash;2025.<br>
+    Drag to orbit &middot; scroll to zoom &middot; click the timeline to scrub &middot;
+    <strong>Gauges</strong> shows each station's id and that day's level &middot; <strong>Compare with</strong> switches between ranking against all days and against the time of year.
+  </footer>
+</main>

@@ -1,0 +1,15 @@
+<script src="capture.js" charset="utf-8"></script>
+<script>
+// Headless capture: open capture page with #start=..&end=..&sub=..; the page
+// renders those frames and POSTs them to capture_server.py, then sets the title.
+(function(){
+  const h = new URLSearchParams(location.hash.slice(1));
+  if (!h.has("start")) return;
+  const go = () => window.__DBG ? __CAPTURE__({port:+(h.get("port")||8781),
+      ...(h.get("layout") === "square" ? {W:1080, H:1080, layout:"square", set:"square"} : {}),
+      start:+h.get("start"), end:h.has("end") ? +h.get("end") : null, sub:+(h.get("sub")||1), subMonsoon:+(h.get("msub")||0)})
+      .then(n => { document.title = "CAPTURED " + n; console.log("[capture] done " + n); })
+    : setTimeout(go, 500);
+  go();
+})();
+</script>
