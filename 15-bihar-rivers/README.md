@@ -1,6 +1,6 @@
 # Every river in Bihar, 2022–2026
 
-[![1 October 2024](media/preview_2024-10-01.jpg)](media/bihar_rivers_square.mp4)
+[![Every river in Bihar: daily river flow compared with the 1991–2020 normal, 2024 monsoon](https://github.com/Archaeo-Programmer/data-visualizations/blob/main/15-bihar-rivers/media/bihar_rivers_2024_monsoon.gif?raw=true)](https://github.com/Archaeo-Programmer/data-visualizations/blob/main/15-bihar-rivers/media/bihar_rivers_square.mp4)
 
 An animated map of daily river flow across Bihar, India, from January 2022 to
 August 2026. Each of 5,738 river reaches is colored by how that day's flow
@@ -105,3 +105,5 @@ ffmpeg; the commands are in `docs/METRICS.md` §5.
 ## Credit
 
 © Andrew Gillreath-Brown.
+
+[![1 October 2024](media/preview_2024-10-01.jpg)](media/bihar_rivers_square.mp4)
